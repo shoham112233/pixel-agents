@@ -2,6 +2,10 @@
 
 VS Code extension with embedded React webview: pixel art office where AI agents (Claude Code terminals) are animated characters.
 
+## ⚠️ Fork: Auto External Session Tracking
+
+**This is a fork.** We added automatic tracking of all Claude sessions in the workspace directory — not just ones launched via "+ Agent". Sessions started from external terminals, CLI, or other tools are auto-detected and shown as characters. See **[FORK_CHANGES.md](./FORK_CHANGES.md)** for the full list of changed files, merge notes for upstream syncing, and tunable constants. Key files modified: `src/types.ts`, `src/constants.ts`, `src/fileWatcher.ts`, `src/agentManager.ts`, `src/PixelAgentsViewProvider.ts`.
+
 ## Architecture
 
 ```

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { AgentSidebar } from './components/AgentSidebar.js';
 import { BottomToolbar } from './components/BottomToolbar.js';
 import { DebugView } from './components/DebugView.js';
 import { ZoomControls } from './components/ZoomControls.js';
@@ -267,6 +268,16 @@ function App() {
       />
 
       {!isDebugMode && <ZoomControls zoom={editor.zoom} onZoomChange={editor.handleZoomChange} />}
+
+      {!isDebugMode && !editor.isEditMode && (
+        <AgentSidebar
+          officeState={officeState}
+          agents={agents}
+          agentTools={agentTools}
+          agentStatuses={agentStatuses}
+          selectedAgent={selectedAgent}
+        />
+      )}
 
       {/* Vignette overlay */}
       <div

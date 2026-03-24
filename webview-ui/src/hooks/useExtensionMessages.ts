@@ -137,7 +137,8 @@ export function useExtensionMessages(
         }
       } else if (msg.type === 'agentCreated') {
         const id = msg.id as number;
-        const folderName = msg.folderName as string | undefined;
+        const folderName =
+          (msg.sessionName as string | undefined) ?? (msg.folderName as string | undefined);
         setAgents((prev) => (prev.includes(id) ? prev : [...prev, id]));
         setSelectedAgent(id);
         os.addAgent(id, undefined, undefined, undefined, undefined, folderName);

@@ -2,7 +2,7 @@ import type * as vscode from 'vscode';
 
 export interface AgentState {
   id: number;
-  terminalRef: vscode.Terminal;
+  terminalRef: vscode.Terminal | null;
   projectDir: string;
   jsonlFile: string;
   fileOffset: number;
@@ -17,13 +17,19 @@ export interface AgentState {
   hadToolsInTurn: boolean;
   /** Workspace folder name (only set for multi-root workspaces) */
   folderName?: string;
+  /** True for agents discovered via JSONL scanning (no VS Code terminal) */
+  isExternal?: boolean;
+  /** Last time new data was read from the JSONL file (epoch ms) */
+  lastActivityTime?: number;
 }
 
 export interface PersistedAgent {
   id: number;
-  terminalName: string;
+  terminalName: string | null;
   jsonlFile: string;
   projectDir: string;
   /** Workspace folder name (only set for multi-root workspaces) */
   folderName?: string;
+  /** True for agents discovered via JSONL scanning (no VS Code terminal) */
+  isExternal?: boolean;
 }

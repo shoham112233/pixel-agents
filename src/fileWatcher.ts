@@ -2,7 +2,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 
-import { FILE_WATCHER_POLL_INTERVAL_MS, PROJECT_SCAN_INTERVAL_MS } from './constants.js';
+import {
+  EXTERNAL_AGENT_RECENT_THRESHOLD_MS,
+  FILE_WATCHER_POLL_INTERVAL_MS,
+  PROJECT_SCAN_INTERVAL_MS,
+} from './constants.js';
 import { cancelPermissionTimer, cancelWaitingTimer, clearAgentActivity } from './timerManager.js';
 import { processTranscriptLine } from './transcriptParser.js';
 import type { AgentState } from './types.js';
@@ -77,6 +81,8 @@ export function readNewLines(
 
     const hasLines = lines.some((l) => l.trim());
     if (hasLines) {
+      // Track last activity for external agent staleness detection
+      agent.lastActivityTime = Date.now();
       // New data arriving — cancel timers (data flowing means agent is still active)
       cancelWaitingTimer(agentId, waitingTimers);
       cancelPermissionTimer(agentId, permissionTimers);
@@ -110,18 +116,59 @@ export function ensureProjectScan(
   persistAgents: () => void,
 ): void {
   if (projectScanTimerRef.current) return;
-  // Seed with all existing JSONL files so we only react to truly new ones
-  try {
-    const files = fs
-      .readdirSync(projectDir)
-      .filter((f) => f.endsWith('.jsonl'))
-      .map((f) => path.join(projectDir, f));
+  console.log(`[Pixel Agents] ensureProjectScan called with projectDir: ${projectDir}`);
+  // Seed with existing JSONL files; auto-adopt recent/active ones as external agents
+  // Scan the base project dir + all worktree dirs
+  const worktreeDirs = getWorktreeDirs(projectDir);
+  const allDirs = [projectDir, ...worktreeDirs];
+  console.log(
+    `[Pixel Agents] Scanning ${allDirs.length} dirs (1 base + ${worktreeDirs.length} worktrees)`,
+  );
+  const now = Date.now();
+  let totalFiles = 0;
+  let adoptedCount = 0;
+  for (const dir of allDirs) {
+    const files = collectJsonlFiles(dir);
+    totalFiles += files.length;
     for (const f of files) {
       knownJsonlFiles.add(f);
+      // Skip files already tracked by an agent
+      let alreadyTracked = false;
+      for (const agent of agents.values()) {
+        if (agent.jsonlFile === f) {
+          alreadyTracked = true;
+          break;
+        }
+      }
+      if (alreadyTracked) continue;
+      // Auto-adopt files that are currently in use OR recently modified
+      try {
+        const stat = fs.statSync(f);
+        const recentMs = now - stat.mtimeMs;
+        if (recentMs < EXTERNAL_AGENT_RECENT_THRESHOLD_MS) {
+          console.log(
+            `[Pixel Agents] Adopting ${path.basename(f)} (age=${Math.round(recentMs / 1000)}s)`,
+          );
+          adoptedCount++;
+          createExternalAgent(
+            f,
+            dir,
+            nextAgentIdRef,
+            agents,
+            fileWatchers,
+            pollingTimers,
+            waitingTimers,
+            permissionTimers,
+            webview,
+            persistAgents,
+          );
+        }
+      } catch {
+        /* ignore stat errors */
+      }
     }
-  } catch {
-    /* dir may not exist yet */
   }
+  console.log(`[Pixel Agents] Scan complete: ${totalFiles} files found, ${adoptedCount} adopted`);
 
   projectScanTimerRef.current = setInterval(() => {
     scanForNewJsonlFiles(
@@ -153,21 +200,21 @@ function scanForNewJsonlFiles(
   webview: vscode.Webview | undefined,
   persistAgents: () => void,
 ): void {
-  let files: string[];
-  try {
-    files = fs
-      .readdirSync(projectDir)
-      .filter((f) => f.endsWith('.jsonl'))
-      .map((f) => path.join(projectDir, f));
-  } catch {
-    return;
+  // Scan the base project dir + all worktree dirs
+  const allDirs = [projectDir, ...getWorktreeDirs(projectDir)];
+  const files: string[] = [];
+  for (const dir of allDirs) {
+    files.push(...collectJsonlFiles(dir));
   }
 
   for (const file of files) {
     if (!knownJsonlFiles.has(file)) {
       knownJsonlFiles.add(file);
-      if (activeAgentIdRef.current !== null) {
-        // Active agent focused → /clear reassignment
+      const fileDir = path.dirname(file);
+      const isBaseDir = fileDir === projectDir;
+
+      if (isBaseDir && activeAgentIdRef.current !== null) {
+        // Active agent focused + file in base dir → /clear reassignment
         console.log(
           `[Pixel Agents] New JSONL detected: ${path.basename(file)}, reassigning to agent ${activeAgentIdRef.current}`,
         );
@@ -183,32 +230,51 @@ function scanForNewJsonlFiles(
           persistAgents,
         );
       } else {
-        // No active agent → try to adopt the focused terminal
-        const activeTerminal = vscode.window.activeTerminal;
-        if (activeTerminal) {
-          let owned = false;
-          for (const agent of agents.values()) {
-            if (agent.terminalRef === activeTerminal) {
-              owned = true;
-              break;
+        // Try to adopt the focused terminal, else create external agent
+        let adopted = false;
+        if (isBaseDir) {
+          const activeTerminal = vscode.window.activeTerminal;
+          if (activeTerminal) {
+            let owned = false;
+            for (const agent of agents.values()) {
+              if (agent.terminalRef === activeTerminal) {
+                owned = true;
+                break;
+              }
+            }
+            if (!owned) {
+              adoptTerminalForFile(
+                activeTerminal,
+                file,
+                fileDir,
+                nextAgentIdRef,
+                agents,
+                activeAgentIdRef,
+                fileWatchers,
+                pollingTimers,
+                waitingTimers,
+                permissionTimers,
+                webview,
+                persistAgents,
+              );
+              adopted = true;
             }
           }
-          if (!owned) {
-            adoptTerminalForFile(
-              activeTerminal,
-              file,
-              projectDir,
-              nextAgentIdRef,
-              agents,
-              activeAgentIdRef,
-              fileWatchers,
-              pollingTimers,
-              waitingTimers,
-              permissionTimers,
-              webview,
-              persistAgents,
-            );
-          }
+        }
+        if (!adopted) {
+          // No suitable terminal or worktree file — create external agent
+          createExternalAgent(
+            file,
+            fileDir,
+            nextAgentIdRef,
+            agents,
+            fileWatchers,
+            pollingTimers,
+            waitingTimers,
+            permissionTimers,
+            webview,
+            persistAgents,
+          );
         }
       }
     }
@@ -267,6 +333,148 @@ function adoptTerminalForFile(
     webview,
   );
   readNewLines(id, agents, waitingTimers, permissionTimers, webview);
+}
+
+/** Extract a display name for an external session from its JSONL file */
+function extractSessionName(jsonlFile: string, projectDir: string): string | undefined {
+  // For worktree sessions, use the worktree name
+  const dirName = path.basename(projectDir);
+  const worktreeMatch = /--claude-worktrees-(.+)$/.exec(dirName);
+  if (worktreeMatch) {
+    return worktreeMatch[1];
+  }
+  // For base sessions, read the first user prompt as the title
+  try {
+    const content = fs.readFileSync(jsonlFile, 'utf-8');
+    for (const line of content.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const record = JSON.parse(line) as Record<string, unknown>;
+        if (record.type !== 'user' || !record.message) continue;
+        const msg = record.message as Record<string, unknown>;
+        const msgContent = msg.content;
+        let text = '';
+        if (typeof msgContent === 'string') {
+          text = msgContent;
+        } else if (Array.isArray(msgContent)) {
+          for (const block of msgContent) {
+            if (
+              typeof block === 'object' &&
+              block !== null &&
+              (block as Record<string, unknown>).type === 'text'
+            ) {
+              text = String((block as Record<string, unknown>).text ?? '');
+              break;
+            }
+          }
+        }
+        if (text) {
+          return text.slice(0, 40).trim() + (text.length > 40 ? '...' : '');
+        }
+      } catch {
+        /* skip malformed lines */
+      }
+    }
+  } catch {
+    /* file read error */
+  }
+  return undefined;
+}
+
+function createExternalAgent(
+  jsonlFile: string,
+  projectDir: string,
+  nextAgentIdRef: { current: number },
+  agents: Map<number, AgentState>,
+  fileWatchers: Map<number, fs.FSWatcher>,
+  pollingTimers: Map<number, ReturnType<typeof setInterval>>,
+  waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
+  permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
+  webview: vscode.Webview | undefined,
+  persistAgents: () => void,
+): void {
+  const id = nextAgentIdRef.current++;
+  const agent: AgentState = {
+    id,
+    terminalRef: null,
+    projectDir,
+    jsonlFile,
+    fileOffset: 0,
+    lineBuffer: '',
+    activeToolIds: new Set(),
+    activeToolStatuses: new Map(),
+    activeToolNames: new Map(),
+    activeSubagentToolIds: new Map(),
+    activeSubagentToolNames: new Map(),
+    isWaiting: false,
+    permissionSent: false,
+    hadToolsInTurn: false,
+    isExternal: true,
+    lastActivityTime: Date.now(),
+  };
+
+  // Use file mtime as initial activity time so old sessions don't look immediately stale
+  try {
+    const stat = fs.statSync(jsonlFile);
+    agent.lastActivityTime = stat.mtimeMs;
+  } catch {
+    /* use Date.now() fallback */
+  }
+
+  agents.set(id, agent);
+  persistAgents();
+
+  const sessionName = extractSessionName(jsonlFile, projectDir);
+  console.log(
+    `[Pixel Agents] Agent ${id}: created external agent for ${path.basename(jsonlFile)}${sessionName ? ` (${sessionName})` : ''}`,
+  );
+  webview?.postMessage({ type: 'agentCreated', id, isExternal: true, sessionName });
+
+  startFileWatching(
+    id,
+    jsonlFile,
+    agents,
+    fileWatchers,
+    pollingTimers,
+    waitingTimers,
+    permissionTimers,
+    webview,
+  );
+  readNewLines(id, agents, waitingTimers, permissionTimers, webview);
+}
+
+/** Find worktree project dirs that match the base project dir */
+function getWorktreeDirs(projectDir: string): string[] {
+  const parentDir = path.dirname(projectDir);
+  const baseName = path.basename(projectDir);
+  const prefix = baseName + '--claude-worktrees-';
+  try {
+    return fs
+      .readdirSync(parentDir)
+      .filter((d) => d.startsWith(prefix))
+      .map((d) => path.join(parentDir, d))
+      .filter((d) => {
+        try {
+          return fs.statSync(d).isDirectory();
+        } catch {
+          return false;
+        }
+      });
+  } catch {
+    return [];
+  }
+}
+
+/** Collect all .jsonl files from a directory */
+function collectJsonlFiles(dir: string): string[] {
+  try {
+    return fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith('.jsonl'))
+      .map((f) => path.join(dir, f));
+  } catch {
+    return [];
+  }
 }
 
 export function reassignAgentToFile(

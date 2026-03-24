@@ -6,6 +6,14 @@ export const TOOL_DONE_DELAY_MS = 300;
 export const PERMISSION_TIMER_DELAY_MS = 7000;
 export const TEXT_IDLE_DELAY_MS = 5000;
 
+// ── External Agent Tracking ──────────────────────────────────
+/** Remove external agent after this much inactivity (no new JSONL data) */
+export const EXTERNAL_AGENT_STALE_MS = 2 * 86_400_000;
+/** On startup, auto-adopt JSONL files modified within this window */
+export const EXTERNAL_AGENT_RECENT_THRESHOLD_MS = 2 * 86_400_000;
+/** How often to check for stale external agents */
+export const EXTERNAL_AGENT_STALE_CHECK_INTERVAL_MS = 10_000;
+
 // ── Display Truncation ──────────────────────────────────────
 export const BASH_COMMAND_DISPLAY_MAX_LENGTH = 30;
 export const TASK_DESCRIPTION_DISPLAY_MAX_LENGTH = 40;

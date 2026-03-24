@@ -23,6 +23,29 @@ export function getProjectDirPath(cwd?: string): string | null {
   return projectDir;
 }
 
+/**
+ * Get the base project dir for scanning. If the workspace is inside a
+ * `.claude/worktrees/<name>` directory, resolves to the parent project's dir.
+ * This ensures we scan the base project + all its worktrees regardless of
+ * which worktree VS Code was opened in.
+ */
+export function getBaseProjectDirPath(cwd?: string): string | null {
+  const workspacePath = cwd || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (!workspacePath) return null;
+  // Check if inside a worktree: <base>/.claude/worktrees/<name>
+  const worktreeMarker = `${path.sep}.claude${path.sep}worktrees${path.sep}`;
+  const idx = workspacePath.indexOf(worktreeMarker);
+  const basePath = idx !== -1 ? workspacePath.substring(0, idx) : workspacePath;
+  const dirName = basePath.replace(/[^a-zA-Z0-9-]/g, '-');
+  const projectDir = path.join(os.homedir(), '.claude', 'projects', dirName);
+  if (idx !== -1) {
+    console.log(
+      `[Pixel Agents] Base project dir (resolved from worktree): ${basePath} → ${dirName}`,
+    );
+  }
+  return projectDir;
+}
+
 export async function launchNewTerminal(
   nextAgentIdRef: { current: number },
   nextTerminalIndexRef: { current: number },
@@ -187,10 +210,11 @@ export function persistAgents(
   for (const agent of agents.values()) {
     persisted.push({
       id: agent.id,
-      terminalName: agent.terminalRef.name,
+      terminalName: agent.terminalRef?.name ?? null,
       jsonlFile: agent.jsonlFile,
       projectDir: agent.projectDir,
       folderName: agent.folderName,
+      isExternal: agent.isExternal,
     });
   }
   context.workspaceState.update(WORKSPACE_KEY_AGENTS, persisted);
@@ -221,8 +245,19 @@ export function restoreAgents(
   let restoredProjectDir: string | null = null;
 
   for (const p of persisted) {
-    const terminal = liveTerminals.find((t) => t.name === p.terminalName);
-    if (!terminal) continue;
+    let terminal: vscode.Terminal | null = null;
+    if (p.isExternal) {
+      // External agents don't need a terminal — but skip if JSONL file is gone
+      try {
+        if (!fs.existsSync(p.jsonlFile)) continue;
+      } catch {
+        continue;
+      }
+    } else {
+      const found = liveTerminals.find((t) => t.name === p.terminalName);
+      if (!found) continue;
+      terminal = found;
+    }
 
     const agent: AgentState = {
       id: p.id,
@@ -240,18 +275,24 @@ export function restoreAgents(
       permissionSent: false,
       hadToolsInTurn: false,
       folderName: p.folderName,
+      isExternal: p.isExternal,
+      lastActivityTime: p.isExternal ? Date.now() : undefined,
     };
 
     agents.set(p.id, agent);
     knownJsonlFiles.add(p.jsonlFile);
-    console.log(`[Pixel Agents] Restored agent ${p.id} → terminal "${p.terminalName}"`);
+    console.log(
+      `[Pixel Agents] Restored agent ${p.id} → ${p.isExternal ? 'external' : `terminal "${p.terminalName}"`}`,
+    );
 
     if (p.id > maxId) maxId = p.id;
     // Extract terminal index from name like "Claude Code #3"
-    const match = p.terminalName.match(/#(\d+)$/);
-    if (match) {
-      const idx = parseInt(match[1], 10);
-      if (idx > maxIdx) maxIdx = idx;
+    if (p.terminalName) {
+      const match = p.terminalName.match(/#(\d+)$/);
+      if (match) {
+        const idx = parseInt(match[1], 10);
+        if (idx > maxIdx) maxIdx = idx;
+      }
     }
 
     restoredProjectDir = p.projectDir;

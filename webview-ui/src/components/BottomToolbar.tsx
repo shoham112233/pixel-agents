@@ -117,6 +117,9 @@ export function BottomToolbar({
 
   return (
     <div style={panelStyle}>
+      <span style={{ fontSize: '12px', color: 'var(--pixel-text)', opacity: 0.5 }}>
+        v1.2.0-fork
+      </span>
       <div ref={folderPickerRef} style={{ position: 'relative' }}>
         <button
           onClick={handleAgentClick}

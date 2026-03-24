@@ -4,6 +4,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 
 import {
+  getBaseProjectDirPath,
   getProjectDirPath,
   launchNewTerminal,
   persistAgents,
@@ -27,6 +28,8 @@ import {
 } from './assetLoader.js';
 import { readConfig, writeConfig } from './configPersistence.js';
 import {
+  EXTERNAL_AGENT_STALE_CHECK_INTERVAL_MS,
+  EXTERNAL_AGENT_STALE_MS,
   GLOBAL_KEY_SOUND_ENABLED,
   LAYOUT_REVISION_KEY,
   WORKSPACE_KEY_AGENT_SEATS,
@@ -59,6 +62,9 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
 
   // Root path of bundled assets (set once on first load)
   private assetsRoot: string | null = null;
+
+  // External agent staleness cleanup
+  externalStaleTimer: ReturnType<typeof setInterval> | null = null;
 
   // Cross-window layout sync
   layoutWatcher: LayoutWatcher | null = null;
@@ -103,13 +109,28 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         );
       } else if (message.type === 'focusAgent') {
         const agent = this.agents.get(message.id);
-        if (agent) {
+        if (agent?.terminalRef) {
           agent.terminalRef.show();
         }
       } else if (message.type === 'closeAgent') {
         const agent = this.agents.get(message.id);
         if (agent) {
-          agent.terminalRef.dispose();
+          if (agent.terminalRef) {
+            agent.terminalRef.dispose();
+          } else {
+            // External agent — just remove it directly
+            removeAgent(
+              agent.id,
+              this.agents,
+              this.fileWatchers,
+              this.pollingTimers,
+              this.waitingTimers,
+              this.permissionTimers,
+              this.jsonlPollTimers,
+              this.persistAgents,
+            );
+            webviewView.webview.postMessage({ type: 'agentClosed', id: agent.id });
+          }
         }
       } else if (message.type === 'saveAgentSeats') {
         // Store seat assignments in a separate key (never touched by persistAgents)
@@ -156,10 +177,15 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         }
 
         // Ensure project scan runs even with no restored agents (to adopt external terminals)
-        const projectDir = getProjectDirPath();
-        const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-        console.log('[Extension] workspaceRoot:', workspaceRoot);
-        console.log('[Extension] projectDir:', projectDir);
+        // Use base project dir so worktree workspaces also scan the parent project + siblings
+        const wsFolders2 = vscode.workspace.workspaceFolders;
+        console.log(
+          `[Pixel Agents] workspaceFolders: ${wsFolders2 ? wsFolders2.map((f) => f.uri.fsPath).join(', ') : 'NULL'}`,
+        );
+        const projectDir = getBaseProjectDirPath();
+        const workspaceRoot = wsFolders2?.[0]?.uri.fsPath;
+        console.log(`[Pixel Agents] projectDir: ${projectDir}`);
+        console.log(`[Pixel Agents] workspaceRoot: ${workspaceRoot}`);
         if (projectDir) {
           ensureProjectScan(
             projectDir,
@@ -175,6 +201,9 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
             this.webview,
             this.persistAgents,
           );
+
+          // Start external agent staleness cleanup
+          this.startExternalStaleCheck();
 
           // Load furniture assets BEFORE sending layout
           (async () => {
@@ -445,6 +474,38 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private startExternalStaleCheck(): void {
+    if (this.externalStaleTimer) return;
+    this.externalStaleTimer = setInterval(() => {
+      for (const [id, agent] of this.agents) {
+        if (!agent.isExternal) continue;
+        // Check if session is still active via file mtime or last read activity
+        const now = Date.now();
+        let lastActivity = agent.lastActivityTime ?? 0;
+        try {
+          const mtime = fs.statSync(agent.jsonlFile).mtimeMs;
+          if (mtime > lastActivity) lastActivity = mtime;
+        } catch {
+          /* file may be gone */
+        }
+        if (now - lastActivity > EXTERNAL_AGENT_STALE_MS) {
+          console.log(`[Pixel Agents] External agent ${id} is stale (file not in use), removing`);
+          removeAgent(
+            id,
+            this.agents,
+            this.fileWatchers,
+            this.pollingTimers,
+            this.waitingTimers,
+            this.permissionTimers,
+            this.jsonlPollTimers,
+            this.persistAgents,
+          );
+          this.webview?.postMessage({ type: 'agentClosed', id });
+        }
+      }
+    }, EXTERNAL_AGENT_STALE_CHECK_INTERVAL_MS);
+  }
+
   private startLayoutWatcher(): void {
     if (this.layoutWatcher) return;
     this.layoutWatcher = watchLayoutFile((layout) => {
@@ -456,6 +517,10 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   dispose() {
     this.layoutWatcher?.dispose();
     this.layoutWatcher = null;
+    if (this.externalStaleTimer) {
+      clearInterval(this.externalStaleTimer);
+      this.externalStaleTimer = null;
+    }
     for (const id of [...this.agents.keys()]) {
       removeAgent(
         id,
