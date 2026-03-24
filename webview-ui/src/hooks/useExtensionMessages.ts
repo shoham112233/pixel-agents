@@ -143,6 +143,14 @@ export function useExtensionMessages(
         setSelectedAgent(id);
         os.addAgent(id, undefined, undefined, undefined, undefined, folderName);
         saveAgentSeats(os);
+      } else if (msg.type === 'agentSessionName') {
+        // Async summary update from claude -p
+        const id = msg.id as number;
+        const sessionName = msg.sessionName as string;
+        const ch = os.characters.get(id);
+        if (ch) {
+          ch.folderName = sessionName;
+        }
       } else if (msg.type === 'agentClosed') {
         const id = msg.id as number;
         setAgents((prev) => prev.filter((a) => a !== id));

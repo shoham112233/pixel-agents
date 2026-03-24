@@ -1,4 +1,6 @@
+import { execFile } from 'child_process';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 
@@ -335,15 +337,40 @@ function adoptTerminalForFile(
   readNewLines(id, agents, waitingTimers, permissionTimers, webview);
 }
 
-/** Extract a display name for an external session from its JSONL file */
-function extractSessionName(jsonlFile: string, projectDir: string): string | undefined {
-  // For worktree sessions, use the worktree name
-  const dirName = path.basename(projectDir);
-  const worktreeMatch = /--claude-worktrees-(.+)$/.exec(dirName);
-  if (worktreeMatch) {
-    return worktreeMatch[1];
+// ── Session Summary Cache ──────────────────────────────────────
+const SUMMARY_CACHE_FILE = path.join(os.homedir(), '.pixel-agents', 'session-summaries.json');
+let _summaryCache: Record<string, string> | null = null;
+
+function loadSummaryCache(): Record<string, string> {
+  if (_summaryCache) return _summaryCache;
+  try {
+    if (fs.existsSync(SUMMARY_CACHE_FILE)) {
+      _summaryCache = JSON.parse(fs.readFileSync(SUMMARY_CACHE_FILE, 'utf-8')) as Record<
+        string,
+        string
+      >;
+      return _summaryCache;
+    }
+  } catch {
+    /* ignore */
   }
-  // For base sessions, read the first user prompt as the title
+  _summaryCache = {};
+  return _summaryCache;
+}
+
+function saveSummaryCache(): void {
+  if (!_summaryCache) return;
+  try {
+    const dir = path.dirname(SUMMARY_CACHE_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(SUMMARY_CACHE_FILE, JSON.stringify(_summaryCache, null, 2), 'utf-8');
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Extract first user prompt text from a JSONL file */
+function extractFirstPrompt(jsonlFile: string): string | undefined {
   try {
     const content = fs.readFileSync(jsonlFile, 'utf-8');
     for (const line of content.split('\n')) {
@@ -368,15 +395,70 @@ function extractSessionName(jsonlFile: string, projectDir: string): string | und
             }
           }
         }
-        if (text) {
-          return text.slice(0, 40).trim() + (text.length > 40 ? '...' : '');
-        }
+        if (text) return text;
       } catch {
         /* skip malformed lines */
       }
     }
   } catch {
     /* file read error */
+  }
+  return undefined;
+}
+
+/**
+ * Summarize a session using `claude -p` and update the webview when done.
+ * Results are cached so each session is only summarized once.
+ */
+function summarizeSession(
+  jsonlFile: string,
+  agentId: number,
+  webview: vscode.Webview | undefined,
+): void {
+  const cacheKey = path.basename(jsonlFile, '.jsonl');
+  const cache = loadSummaryCache();
+  if (cache[cacheKey]) return; // already summarized
+
+  const firstPrompt = extractFirstPrompt(jsonlFile);
+  if (!firstPrompt) return;
+
+  const prompt = `Summarize this coding task in 6-8 words as a short title. Only output the title, nothing else. Task: ${firstPrompt.slice(0, 500)}`;
+
+  execFile('claude', ['-p', prompt], { timeout: 30000 }, (err, stdout) => {
+    if (err) {
+      console.log(`[Pixel Agents] claude -p failed for agent ${agentId}: ${err.message}`);
+      return;
+    }
+    const summary = stdout.trim();
+    if (!summary) return;
+
+    cache[cacheKey] = summary;
+    saveSummaryCache();
+    console.log(`[Pixel Agents] Agent ${agentId} summary: ${summary}`);
+
+    // Update the webview with the new name
+    webview?.postMessage({ type: 'agentSessionName', id: agentId, sessionName: summary });
+  });
+}
+
+/** Extract a display name for an external session from its JSONL file */
+function extractSessionName(jsonlFile: string, projectDir: string): string | undefined {
+  // Check summary cache first
+  const cacheKey = path.basename(jsonlFile, '.jsonl');
+  const cache = loadSummaryCache();
+  if (cache[cacheKey]) return cache[cacheKey];
+
+  // For worktree sessions, use the worktree name
+  const dirName = path.basename(projectDir);
+  const worktreeMatch = /--claude-worktrees-(.+)$/.exec(dirName);
+  if (worktreeMatch) {
+    return worktreeMatch[1];
+  }
+
+  // Fallback: first 40 chars of the first user prompt
+  const prompt = extractFirstPrompt(jsonlFile);
+  if (prompt) {
+    return prompt.slice(0, 40).trim() + (prompt.length > 40 ? '...' : '');
   }
   return undefined;
 }
@@ -429,6 +511,9 @@ function createExternalAgent(
     `[Pixel Agents] Agent ${id}: created external agent for ${path.basename(jsonlFile)}${sessionName ? ` (${sessionName})` : ''}`,
   );
   webview?.postMessage({ type: 'agentCreated', id, isExternal: true, sessionName });
+
+  // Kick off async summarization (updates webview when done)
+  summarizeSession(jsonlFile, id, webview);
 
   startFileWatching(
     id,
