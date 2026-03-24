@@ -2,7 +2,12 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 
-import { FILE_WATCHER_POLL_INTERVAL_MS, PROJECT_SCAN_INTERVAL_MS } from './constants.js';
+import {
+  EXTERNAL_SESSION_RECENCY_MS,
+  EXTERNAL_SESSION_STALE_CHECK_MS,
+  FILE_WATCHER_POLL_INTERVAL_MS,
+  PROJECT_SCAN_INTERVAL_MS,
+} from './constants.js';
 import { cancelPermissionTimer, cancelWaitingTimer, clearAgentActivity } from './timerManager.js';
 import { processTranscriptLine } from './transcriptParser.js';
 import type { AgentState } from './types.js';
@@ -183,8 +188,9 @@ function scanForNewJsonlFiles(
           persistAgents,
         );
       } else {
-        // No active agent → try to adopt the focused terminal
+        // No active agent → try to adopt the focused terminal, or create external agent
         const activeTerminal = vscode.window.activeTerminal;
+        let adopted = false;
         if (activeTerminal) {
           let owned = false;
           for (const agent of agents.values()) {
@@ -208,7 +214,23 @@ function scanForNewJsonlFiles(
               webview,
               persistAgents,
             );
+            adopted = true;
           }
+        }
+        if (!adopted) {
+          // No terminal to adopt — check if this is an active external session
+          createExternalAgent(
+            file,
+            projectDir,
+            nextAgentIdRef,
+            agents,
+            fileWatchers,
+            pollingTimers,
+            waitingTimers,
+            permissionTimers,
+            webview,
+            persistAgents,
+          );
         }
       }
     }
@@ -267,6 +289,197 @@ function adoptTerminalForFile(
     webview,
   );
   readNewLines(id, agents, waitingTimers, permissionTimers, webview);
+}
+
+function createExternalAgent(
+  jsonlFile: string,
+  projectDir: string,
+  nextAgentIdRef: { current: number },
+  agents: Map<number, AgentState>,
+  fileWatchers: Map<number, fs.FSWatcher>,
+  pollingTimers: Map<number, ReturnType<typeof setInterval>>,
+  waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
+  permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
+  webview: vscode.Webview | undefined,
+  persistAgents: () => void,
+): void {
+  // Check if file is recently active
+  try {
+    const stat = fs.statSync(jsonlFile);
+    const age = Date.now() - stat.mtimeMs;
+    if (age > EXTERNAL_SESSION_RECENCY_MS) {
+      return; // File is too old, skip
+    }
+  } catch {
+    return;
+  }
+
+  // Check if already tracked by an existing agent
+  for (const agent of agents.values()) {
+    if (agent.jsonlFile === jsonlFile) return;
+  }
+
+  const id = nextAgentIdRef.current++;
+  const agent: AgentState = {
+    id,
+    // No terminalRef — external session
+    projectDir,
+    jsonlFile,
+    fileOffset: 0,
+    lineBuffer: '',
+    activeToolIds: new Set(),
+    activeToolStatuses: new Map(),
+    activeToolNames: new Map(),
+    activeSubagentToolIds: new Map(),
+    activeSubagentToolNames: new Map(),
+    isWaiting: false,
+    permissionSent: false,
+    hadToolsInTurn: false,
+    isExternal: true,
+  };
+
+  agents.set(id, agent);
+  persistAgents();
+
+  console.log(
+    `[Pixel Agents] Agent ${id}: external session detected for ${path.basename(jsonlFile)}`,
+  );
+  webview?.postMessage({ type: 'agentCreated', id, isExternal: true });
+
+  startFileWatching(
+    id,
+    jsonlFile,
+    agents,
+    fileWatchers,
+    pollingTimers,
+    waitingTimers,
+    permissionTimers,
+    webview,
+  );
+  readNewLines(id, agents, waitingTimers, permissionTimers, webview);
+}
+
+/**
+ * Scan for already-active external sessions on startup.
+ * Checks existing JSONL files that aren't tracked by any agent.
+ */
+export function scanForActiveExternalSessions(
+  projectDir: string,
+  knownJsonlFiles: Set<string>,
+  nextAgentIdRef: { current: number },
+  agents: Map<number, AgentState>,
+  fileWatchers: Map<number, fs.FSWatcher>,
+  pollingTimers: Map<number, ReturnType<typeof setInterval>>,
+  waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
+  permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
+  webview: vscode.Webview | undefined,
+  persistAgents: () => void,
+): void {
+  let files: string[];
+  try {
+    files = fs
+      .readdirSync(projectDir)
+      .filter((f) => f.endsWith('.jsonl'))
+      .map((f) => path.join(projectDir, f));
+  } catch {
+    return;
+  }
+
+  for (const file of files) {
+    // Skip files already tracked by agents
+    let alreadyTracked = false;
+    for (const agent of agents.values()) {
+      if (agent.jsonlFile === file) {
+        alreadyTracked = true;
+        break;
+      }
+    }
+    if (alreadyTracked) continue;
+
+    // Mark as known so the regular scan won't re-process it
+    knownJsonlFiles.add(file);
+
+    createExternalAgent(
+      file,
+      projectDir,
+      nextAgentIdRef,
+      agents,
+      fileWatchers,
+      pollingTimers,
+      waitingTimers,
+      permissionTimers,
+      webview,
+      persistAgents,
+    );
+  }
+}
+
+/**
+ * Periodically remove external agents whose JSONL files have gone stale
+ * (not modified within the recency window).
+ */
+export function startExternalSessionCleanup(
+  agents: Map<number, AgentState>,
+  fileWatchers: Map<number, fs.FSWatcher>,
+  pollingTimers: Map<number, ReturnType<typeof setInterval>>,
+  waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
+  permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
+  jsonlPollTimers: Map<number, ReturnType<typeof setInterval>>,
+  webview: vscode.Webview | undefined,
+  persistAgents: () => void,
+): ReturnType<typeof setInterval> {
+  return setInterval(() => {
+    for (const [id, agent] of agents) {
+      if (!agent.isExternal) continue;
+
+      // Check if file is still being written to
+      try {
+        const stat = fs.statSync(agent.jsonlFile);
+        const age = Date.now() - stat.mtimeMs;
+        if (age > EXTERNAL_SESSION_RECENCY_MS) {
+          // File is stale — remove external agent
+          console.log(
+            `[Pixel Agents] Agent ${id}: external session stale, removing (${path.basename(agent.jsonlFile)})`,
+          );
+
+          // Stop file watching
+          fileWatchers.get(id)?.close();
+          fileWatchers.delete(id);
+          const pt = pollingTimers.get(id);
+          if (pt) clearInterval(pt);
+          pollingTimers.delete(id);
+          try {
+            fs.unwatchFile(agent.jsonlFile);
+          } catch {
+            /* ignore */
+          }
+
+          cancelWaitingTimer(id, waitingTimers);
+          cancelPermissionTimer(id, permissionTimers);
+
+          const jpt = jsonlPollTimers.get(id);
+          if (jpt) clearInterval(jpt);
+          jsonlPollTimers.delete(id);
+
+          agents.delete(id);
+          persistAgents();
+          webview?.postMessage({ type: 'agentClosed', id });
+        }
+      } catch {
+        /* file may have been deleted — remove agent */
+        fileWatchers.get(id)?.close();
+        fileWatchers.delete(id);
+        const pt = pollingTimers.get(id);
+        if (pt) clearInterval(pt);
+        pollingTimers.delete(id);
+        cancelWaitingTimer(id, waitingTimers);
+        cancelPermissionTimer(id, permissionTimers);
+        agents.delete(id);
+        persistAgents();
+        webview?.postMessage({ type: 'agentClosed', id });
+      }
+    }
+  }, EXTERNAL_SESSION_STALE_CHECK_MS);
 }
 
 export function reassignAgentToFile(

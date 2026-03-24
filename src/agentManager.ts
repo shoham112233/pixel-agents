@@ -187,10 +187,11 @@ export function persistAgents(
   for (const agent of agents.values()) {
     persisted.push({
       id: agent.id,
-      terminalName: agent.terminalRef.name,
+      terminalName: agent.terminalRef?.name,
       jsonlFile: agent.jsonlFile,
       projectDir: agent.projectDir,
       folderName: agent.folderName,
+      isExternal: agent.isExternal,
     });
   }
   context.workspaceState.update(WORKSPACE_KEY_AGENTS, persisted);
@@ -221,8 +222,11 @@ export function restoreAgents(
   let restoredProjectDir: string | null = null;
 
   for (const p of persisted) {
-    const terminal = liveTerminals.find((t) => t.name === p.terminalName);
-    if (!terminal) continue;
+    // External agents don't need a terminal match
+    const terminal = p.terminalName
+      ? liveTerminals.find((t) => t.name === p.terminalName)
+      : undefined;
+    if (!p.isExternal && !terminal) continue;
 
     const agent: AgentState = {
       id: p.id,
@@ -240,6 +244,7 @@ export function restoreAgents(
       permissionSent: false,
       hadToolsInTurn: false,
       folderName: p.folderName,
+      isExternal: p.isExternal,
     };
 
     agents.set(p.id, agent);
@@ -248,7 +253,7 @@ export function restoreAgents(
 
     if (p.id > maxId) maxId = p.id;
     // Extract terminal index from name like "Claude Code #3"
-    const match = p.terminalName.match(/#(\d+)$/);
+    const match = p.terminalName?.match(/#(\d+)$/);
     if (match) {
       const idx = parseInt(match[1], 10);
       if (idx > maxIdx) maxIdx = idx;
@@ -350,11 +355,15 @@ export function sendExistingAgents(
     Record<string, { palette?: number; seatId?: string }>
   >(WORKSPACE_KEY_AGENT_SEATS, {});
 
-  // Include folderName per agent
+  // Include folderName and isExternal per agent
   const folderNames: Record<number, string> = {};
+  const externalAgents: Record<number, boolean> = {};
   for (const [id, agent] of agents) {
     if (agent.folderName) {
       folderNames[id] = agent.folderName;
+    }
+    if (agent.isExternal) {
+      externalAgents[id] = true;
     }
   }
   console.log(
@@ -366,6 +375,7 @@ export function sendExistingAgents(
     agents: agentIds,
     agentMeta,
     folderNames,
+    externalAgents,
   });
 
   sendCurrentAgentStatuses(agents, webview);

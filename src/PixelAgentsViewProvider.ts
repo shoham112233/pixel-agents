@@ -31,7 +31,11 @@ import {
   LAYOUT_REVISION_KEY,
   WORKSPACE_KEY_AGENT_SEATS,
 } from './constants.js';
-import { ensureProjectScan } from './fileWatcher.js';
+import {
+  ensureProjectScan,
+  scanForActiveExternalSessions,
+  startExternalSessionCleanup,
+} from './fileWatcher.js';
 import type { LayoutWatcher } from './layoutPersistence.js';
 import { readLayoutFromFile, watchLayoutFile, writeLayoutToFile } from './layoutPersistence.js';
 import type { AgentState } from './types.js';
@@ -62,6 +66,9 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
 
   // Cross-window layout sync
   layoutWatcher: LayoutWatcher | null = null;
+
+  // External session cleanup timer
+  externalCleanupTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(private readonly context: vscode.ExtensionContext) {}
 
@@ -103,13 +110,28 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         );
       } else if (message.type === 'focusAgent') {
         const agent = this.agents.get(message.id);
-        if (agent) {
+        if (agent?.terminalRef) {
           agent.terminalRef.show();
         }
       } else if (message.type === 'closeAgent') {
         const agent = this.agents.get(message.id);
         if (agent) {
-          agent.terminalRef.dispose();
+          if (agent.terminalRef) {
+            agent.terminalRef.dispose();
+          } else {
+            // External agent — just remove it directly
+            removeAgent(
+              agent.id,
+              this.agents,
+              this.fileWatchers,
+              this.pollingTimers,
+              this.waitingTimers,
+              this.permissionTimers,
+              this.jsonlPollTimers,
+              this.persistAgents,
+            );
+            webviewView.webview.postMessage({ type: 'agentClosed', id: agent.id });
+          }
         }
       } else if (message.type === 'saveAgentSeats') {
         // Store seat assignments in a separate key (never touched by persistAgents)
@@ -175,6 +197,34 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
             this.webview,
             this.persistAgents,
           );
+
+          // Scan for active external sessions (Claude running outside VS Code)
+          scanForActiveExternalSessions(
+            projectDir,
+            this.knownJsonlFiles,
+            this.nextAgentId,
+            this.agents,
+            this.fileWatchers,
+            this.pollingTimers,
+            this.waitingTimers,
+            this.permissionTimers,
+            this.webview,
+            this.persistAgents,
+          );
+
+          // Start periodic cleanup of stale external sessions
+          if (!this.externalCleanupTimer) {
+            this.externalCleanupTimer = startExternalSessionCleanup(
+              this.agents,
+              this.fileWatchers,
+              this.pollingTimers,
+              this.waitingTimers,
+              this.permissionTimers,
+              this.jsonlPollTimers,
+              this.webview,
+              this.persistAgents,
+            );
+          }
 
           // Load furniture assets BEFORE sending layout
           (async () => {
@@ -354,7 +404,7 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
       this.activeAgentId.current = null;
       if (!terminal) return;
       for (const [id, agent] of this.agents) {
-        if (agent.terminalRef === terminal) {
+        if (agent.terminalRef && agent.terminalRef === terminal) {
           this.activeAgentId.current = id;
           webviewView.webview.postMessage({ type: 'agentSelected', id });
           break;
@@ -364,7 +414,7 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
 
     vscode.window.onDidCloseTerminal((closed) => {
       for (const [id, agent] of this.agents) {
-        if (agent.terminalRef === closed) {
+        if (agent.terminalRef && agent.terminalRef === closed) {
           if (this.activeAgentId.current === id) {
             this.activeAgentId.current = null;
           }
@@ -456,6 +506,10 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   dispose() {
     this.layoutWatcher?.dispose();
     this.layoutWatcher = null;
+    if (this.externalCleanupTimer) {
+      clearInterval(this.externalCleanupTimer);
+      this.externalCleanupTimer = null;
+    }
     for (const id of [...this.agents.keys()]) {
       removeAgent(
         id,
