@@ -6,6 +6,12 @@ export const TOOL_DONE_DELAY_MS = 300;
 export const PERMISSION_TIMER_DELAY_MS = 7000;
 export const TEXT_IDLE_DELAY_MS = 5000;
 
+// ── External Session Detection ──────────────────────────────
+/** Consider an external JSONL file "active" if modified within this window (ms) */
+export const EXTERNAL_SESSION_RECENCY_MS = 120_000;
+/** How often to check for stale external sessions and clean them up (ms) */
+export const EXTERNAL_SESSION_STALE_CHECK_MS = 15_000;
+
 // ── Display Truncation ──────────────────────────────────────
 export const BASH_COMMAND_DISPLAY_MAX_LENGTH = 30;
 export const TASK_DESCRIPTION_DISPLAY_MAX_LENGTH = 40;
